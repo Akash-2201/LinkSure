@@ -148,6 +148,7 @@ class PluggableFetcher:
                 response.headers.get("sa-final-url")
                 or response.headers.get("spb-resolved-url")
                 or response.headers.get("ant-final-url")
+                or response.headers.get("zr-final-url")
                 or response.headers.get("x-final-url")
                 or target_url
             )

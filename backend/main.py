@@ -22,8 +22,10 @@ from pydantic import BaseModel, Field
 
 from backend.checker import (
     ALL_STATUSES,
+    ASIN_STRICT_RE,
     CheckResult,
     LinkCheckerRunner,
+    normalize_amazon_domain,
     parse_input,
 )
 from backend.fetcher import PluggableFetcher
@@ -185,6 +187,8 @@ async def _run_job_task(job: JobState, base_server_url: str):
     try:
         await runner.run()
         async with job.lock:
+            if job.status != "RUNNING":
+                return
             job.status = "CANCELLED" if runner.cancelled else "COMPLETED"
             job.completed_at = time.time()
             done_payload = {
@@ -222,14 +226,30 @@ async def _run_job_task(job: JobState, base_server_url: str):
 @app.post("/api/check")
 async def start_check_job(req: CheckRequest, request: Request, background_tasks: BackgroundTasks):
     """Starts a real link checking job in the background with per-request and per-IP quota enforcement."""
-    # Deduplicate preserving order
+    normalized_domain = normalize_amazon_domain(req.domain)
+    if not normalized_domain:
+        raise HTTPException(status_code=400, detail=f"Unsupported Amazon domain: {req.domain}")
+
+    # Deduplicate preserving order and validate ASIN syntax
     unique_asins: List[str] = []
+    invalid_asins: List[str] = []
     seen: set[str] = set()
     for a in req.asins:
         clean = a.strip().upper()
-        if clean and clean not in seen:
+        if not clean:
+            continue
+        if not ASIN_STRICT_RE.match(clean):
+            invalid_asins.append(clean)
+            continue
+        if clean not in seen:
             seen.add(clean)
             unique_asins.append(clean)
+
+    if invalid_asins and not unique_asins:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid ASIN format: {', '.join(invalid_asins[:5])}",
+        )
 
     if not unique_asins:
         raise HTTPException(status_code=400, detail="No ASINs provided to check")
@@ -245,7 +265,7 @@ async def start_check_job(req: CheckRequest, request: Request, background_tasks:
         billable_count = len(unique_asins)
     else:
         billable_count = sum(
-            1 for asin in unique_asins if QUOTA_STORE.get_cached(asin, req.domain) is None
+            1 for asin in unique_asins if QUOTA_STORE.get_cached(asin, normalized_domain) is None
         )
 
     client_ip = get_client_ip(request)
@@ -259,7 +279,8 @@ async def start_check_job(req: CheckRequest, request: Request, background_tasks:
             status_code=429,
             detail=(
                 f"Hourly rate limit reached ({IP_HOURLY_LIMIT} uncached IDs/hour per IP; "
-                f"{remaining} remaining). Please retry in {max(1, retry_after // 60)} minute(s)."
+                f"{remaining} remaining, {billable_count} uncached requested). "
+                f"Please retry in {max(1, retry_after // 60)} minute(s)."
             ),
             headers={"Retry-After": str(retry_after)},
         )
@@ -269,7 +290,7 @@ async def start_check_job(req: CheckRequest, request: Request, background_tasks:
     job = JobState(
         job_id=job_id,
         asins=unique_asins,
-        domain=req.domain,
+        domain=normalized_domain,
         speed=req.speed,
         is_demo=GLOBAL_DEMO_MODE,
         force_recheck=req.force_recheck,
@@ -284,7 +305,7 @@ async def start_check_job(req: CheckRequest, request: Request, background_tasks:
         "asins_count": len(unique_asins),
         "cached_hits": len(unique_asins) - billable_count,
         "ip_quota_remaining": remaining,
-        "domain": req.domain,
+        "domain": normalized_domain,
         "speed": req.speed,
         "demo_mode": GLOBAL_DEMO_MODE,
     }

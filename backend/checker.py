@@ -30,12 +30,17 @@ STATUS_ERROR = "ERROR"
 ALL_STATUSES = [STATUS_OK, STATUS_REDIRECTED, STATUS_NOT_FOUND, STATUS_BLOCKED, STATUS_ERROR]
 
 # Regex patterns
-ASIN_STRICT_RE = re.compile(r"^[A-Z0-9]{10}$")
-PATH_ASIN_RE = re.compile(r"/(?:dp|gp/product|gp/aw/d|product)/([A-Za-z0-9]{10})", re.IGNORECASE)
+# Real Amazon ASINs (e.g. B0...) and ISBN-10s always contain at least one digit;
+# requiring a digit prevents 10-letter English words like "HEADPHONES" from matching.
+ASIN_STRICT_RE = re.compile(r"^(?=.*\d)[A-Z0-9]{10}$")
+PATH_ASIN_RE = re.compile(r"/(?:dp|gp/product|gp/aw/d|product)/([A-Za-z0-9]{10})(?![A-Za-z0-9])", re.IGNORECASE)
 LINK_TAG_RE = re.compile(r"<link\b[^>]*>", re.IGNORECASE)
 REL_CANON_RE = re.compile(r"""\brel\s*=\s*["']?canonical["']?""", re.IGNORECASE)
-HREF_RE = re.compile(r"""\bhref\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+HREF_RE = re.compile(r"""\bhref\s*=\s*(?:["']([^"']+)["']|([^\s>]+))""", re.IGNORECASE)
 TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+AMAZON_DOMAIN_RE = re.compile(
+    r"^amazon\.(?:in|com|co\.uk|de|ca|co\.jp|fr|es|it|com\.au|com\.br|com\.mx|nl|se|pl|sg|ae|sa|com\.tr|eg|co\.za|com\.be)$"
+)
 
 DEFAULT_HEADERS = {
     "User-Agent": (
@@ -96,6 +101,16 @@ SPEED_PRESETS: Dict[str, SpeedConfig] = {
 }
 
 
+def normalize_amazon_domain(domain: str) -> Optional[str]:
+    """Validates and normalizes an Amazon marketplace domain (strips optional www.)."""
+    cleaned = (domain or "").strip().lower()
+    if cleaned.startswith("www."):
+        cleaned = cleaned[4:]
+    if AMAZON_DOMAIN_RE.match(cleaned):
+        return cleaned
+    return None
+
+
 def headers_for_domain(domain: str) -> Dict[str, str]:
     """Returns realistic browser headers tailored to the target Amazon domain."""
     lang = "en-IN,en;q=0.9"
@@ -135,7 +150,7 @@ def parse_input(raw_text: str) -> ParseSummary:
             invalid_count=0,
         )
 
-    normalized = re.sub(r"[\s,;|\"\'\[\]]+", "\n", raw_text)
+    normalized = re.sub(r"[\s,;|\"\'\[\]()<>]+", "\n", raw_text)
     raw_tokens = [tok.strip() for tok in normalized.split("\n") if tok.strip()]
 
     seen_asins: set[str] = set()
@@ -203,7 +218,8 @@ def extract_canonical_url(html_content: str) -> Optional[str]:
         if REL_CANON_RE.search(tag):
             href_match = HREF_RE.search(tag)
             if href_match:
-                href = html.unescape(href_match.group(1)).strip()
+                raw_href = href_match.group(1) or href_match.group(2) or ""
+                href = html.unescape(raw_href).strip()
                 if href:
                     return href
     return None
@@ -259,54 +275,77 @@ def classify_response(
         return res
 
     body_lower = (body or "").lower()
+    res.title = extract_title(body)
 
-    # 1. Check for Bot-Wall / Captcha / Throttling -> BLOCKED
-    is_blocked_status = status_code in (503, 429)
+    # 1. Explicit HTTP 503/429 throttle / bot-wall -> BLOCKED
+    if status_code in (503, 429):
+        res.status = STATUS_BLOCKED
+        res.note = f"Amazon showed captcha/throttle (HTTP {status_code}) — could not verify (retry later or slow down)"
+        return res
+
+    # 2. HTTP 404 Dog Page -> NOT_FOUND
+    # Must be checked BEFORE body text patterns because Amazon's real 404 pages
+    # include an HTML comment mentioning "automated access" and "api-services-support@amazon.com".
+    if status_code == 404:
+        res.status = STATUS_NOT_FOUND
+        res.note = "Amazon has no page for this ID"
+        return res
+
+    # 3. Soft bot-wall / captcha interstitials (often returned with HTTP 200) -> BLOCKED
     is_captcha_page = (
         "/errors/validatecaptcha" in body_lower
-        or "api-services-support@amazon" in body_lower
-        or "captcha" in body_lower
+        or "/errors_page/validatecaptcha" in body_lower
+        or "validatecaptcha" in body_lower
         or "enter the characters you see below" in body_lower
+        or "type the characters you see in this image" in body_lower
         or "click the button below to continue shopping" in body_lower
-        or "automated access" in body_lower
+        or "sorry, we just need to make sure you're not a robot" in body_lower
+        or bool(re.search(r"<title[^>]*>\s*(?:robot check|amazon\s+captcha|sorry!\s*something went wrong)", body_lower))
     )
-    if is_blocked_status or is_captcha_page:
+    if is_captcha_page:
         res.status = STATUS_BLOCKED
         status_detail = f" (HTTP {status_code})" if status_code else ""
         res.note = f"Amazon showed captcha/throttle{status_detail} — could not verify (retry later or slow down)"
-        res.title = extract_title(body)
         return res
 
-    # 2. Check for Page Not Found (404 or dog page) -> NOT_FOUND
-    is_404_status = status_code == 404
+    # 4. Soft 404 / Page Not Found (for non-404 status codes) -> NOT_FOUND
+    canon_href = extract_canonical_url(body)
+    canon_asin = extract_asin_from_url(canon_href) if canon_href else None
+    has_product_marker = bool(canon_href) or 'id="producttitle"' in body_lower
     is_not_found_page = (
-        "page not found" in body_lower[:6000]
-        or "looking for something?" in body_lower[:8000]
-        or "the web address you entered is not a functioning page" in body_lower[:8000]
+        "the web address you entered is not a functioning page" in body_lower[:8000]
         or "sorry, we couldn't find that page" in body_lower[:8000]
+        or "dogs of amazon" in body_lower[:8000]
+        or (
+            not has_product_marker
+            and any(
+                phrase in body_lower[:8000]
+                for phrase in (
+                    "page not found",
+                    "looking for something?",
+                    "seite wurde nicht gefunden",
+                    "page introuvable",
+                    "pagina non trovata",
+                    "página no encontrada",
+                )
+            )
+        )
     )
-    if is_404_status or is_not_found_page:
+    if is_not_found_page:
         res.status = STATUS_NOT_FOUND
         res.note = "Amazon has no page for this ID"
-        res.title = extract_title(body)
         return res
 
-    # 3. Check for generic server / client errors
+    # 5. Generic server / client errors
     if status_code and status_code >= 400:
         res.status = STATUS_ERROR
         res.note = f"HTTP {status_code}"
-        res.title = extract_title(body)
         return res
 
-    # 4. Extract Title, Final ASIN, and Canonical ASIN
-    res.title = extract_title(body)
+    # 6. Extract Final ASIN and classify OK vs REDIRECTED
     final_asin = extract_asin_from_url(final_url)
-    canon_href = extract_canonical_url(body)
-    canon_asin = extract_asin_from_url(canon_href) if canon_href else None
-
     res.final_asin = final_asin or canon_asin or ""
 
-    # 5. Classify OK vs REDIRECTED
     if final_asin and final_asin != asin:
         res.status = STATUS_REDIRECTED
         res.final_asin = final_asin
@@ -317,6 +356,12 @@ def classify_response(
         res.status = STATUS_REDIRECTED
         res.final_asin = canon_asin
         res.note = f"Page canonical is a different product ({canon_asin})"
+        return res
+
+    if final_asin is None and canon_asin == asin:
+        res.status = STATUS_OK
+        res.final_asin = asin
+        res.note = ""
         return res
 
     if final_asin != asin:

@@ -439,7 +439,9 @@ export const InputSection: React.FC<InputSectionProps> = ({
             }}
           >
             <Play size={16} fill="currentColor" />
-            <span>Check {parseSummary.total_found > 0 ? `${parseSummary.total_found} Links` : 'Links'}</span>
+            <span>
+              Check {parseSummary.total_found > 0 ? `${parseSummary.total_found} ${parseSummary.total_found === 1 ? 'Link' : 'Links'}` : 'Links'}
+            </span>
           </button>
         </div>
       </div>

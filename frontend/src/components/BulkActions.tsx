@@ -29,7 +29,7 @@ export const BulkActions: React.FC<BulkActionsProps> = ({
 
   const handleCopy = (key: string, text: string) => {
     if (!text) return;
-    navigator.clipboard.writeText(text);
+    navigator.clipboard.writeText(text).catch(() => {});
     setCopiedKey(key);
     setTimeout(() => setCopiedKey(null), 2000);
   };
@@ -50,9 +50,17 @@ export const BulkActions: React.FC<BulkActionsProps> = ({
   const problemResults = results.filter((r) => r.status !== 'OK');
   const problemIds = problemResults.map((r) => r.asin).join('\n');
 
+  const blockedCount = results.filter((r) => r.status === 'BLOCKED').length;
+  const errorCount = results.filter((r) => r.status === 'ERROR').length;
   const retryableAsins = results
     .filter((r) => r.status === 'BLOCKED' || r.status === 'ERROR')
     .map((r) => r.asin);
+  const retryLabel =
+    blockedCount > 0 && errorCount > 0
+      ? `Re-check blocked/failed (${retryableAsins.length})`
+      : errorCount > 0
+        ? `Re-check failed (${retryableAsins.length})`
+        : `Re-check blocked only (${retryableAsins.length})`;
 
   const hasCached = results.some((r) => r.cached);
 
@@ -168,7 +176,7 @@ export const BulkActions: React.FC<BulkActionsProps> = ({
             }}
           >
             <RefreshCw size={13} />
-            <span>Re-check blocked only ({retryableAsins.length})</span>
+            <span>{retryLabel}</span>
           </button>
         )}
 

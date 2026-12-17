@@ -39,9 +39,19 @@ export const ResultsTable: React.FC<ResultsTableProps> = ({
   const [copiedAsin, setCopiedAsin] = useState<string | null>(null);
 
   const handleCopyLink = (url: string, id: string) => {
-    navigator.clipboard.writeText(url);
+    navigator.clipboard.writeText(url).catch(() => {});
     setCopiedAsin(id);
     setTimeout(() => setCopiedAsin(null), 2000);
+  };
+
+  const resolveLandedUrl = (item: CheckResult): string => {
+    if (item.status === 'REDIRECTED' && item.final_asin) {
+      if (item.final_url && item.final_url.toUpperCase().includes(item.final_asin.toUpperCase())) {
+        return item.final_url;
+      }
+      return `https://www.${domain}/dp/${item.final_asin}`;
+    }
+    return item.final_url || (item.final_asin ? `https://www.${domain}/dp/${item.final_asin}` : '');
   };
 
   const filteredResults = useMemo(() => {
@@ -329,15 +339,15 @@ export const ResultsTable: React.FC<ResultsTableProps> = ({
                 </td>
               </tr>
             ) : (
-              sortedResults.map((item, idx) => {
+              sortedResults.map((item) => {
                 const isRedirected = item.status === 'REDIRECTED';
                 const isProblem = item.status !== 'OK';
                 const linkUrl = item.start_url || `https://www.${domain}/dp/${item.asin}`;
-                const landedUrl = item.final_url || (item.final_asin ? `https://www.${domain}/dp/${item.final_asin}` : '');
+                const landedUrl = resolveLandedUrl(item);
 
                 return (
                   <tr
-                    key={`${item.asin}-${idx}`}
+                    key={item.asin}
                     className="animate-fade-in"
                     style={{
                       backgroundColor: getRowBg(item.status),
@@ -531,14 +541,14 @@ export const ResultsTable: React.FC<ResultsTableProps> = ({
               : 'No results match the current search or status filter.'}
           </div>
         ) : (
-          sortedResults.map((item, idx) => {
+          sortedResults.map((item) => {
             const isRedirected = item.status === 'REDIRECTED';
             const linkUrl = item.start_url || `https://www.${domain}/dp/${item.asin}`;
-            const landedUrl = item.final_url || (item.final_asin ? `https://www.${domain}/dp/${item.final_asin}` : '');
+            const landedUrl = resolveLandedUrl(item);
 
             return (
               <div
-                key={`mob-${item.asin}-${idx}`}
+                key={`mob-${item.asin}`}
                 className="animate-fade-in"
                 style={{
                   backgroundColor: getRowBg(item.status),

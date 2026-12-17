@@ -5,7 +5,7 @@
   "private": true,
   "scripts": {
     "dev": "node dev.js",
-    "dev:demo": "cross-env DEMO_MODE=1 node dev.js",
+    "dev:demo": "node dev.js --demo",
     "test": "pytest tests -v",
     "build": "cd frontend && npm run build"
   }

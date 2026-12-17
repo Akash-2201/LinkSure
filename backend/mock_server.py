@@ -35,6 +35,54 @@ MOCK_PRODUCTS = {
         "title": "beAAtho Fusion Work & Study Desk with Drawer & Cabinet, 17mm Engineered Wood (Walnut Finish)",
         "canonical": "https://www.amazon.in/dp/B0FSMG7J6Q",
     },
+    # Sample IDs loaded by the UI "Load Sample (8 IDs)" button
+    "B0DS8PP26V": {
+        "title": "BHAJANSHREE Bedside Safety Handle Folding Bed Assist Grab Bar for Adults | Storage Pocket Fall Prevention",
+        "canonical": "https://www.amazon.in/dp/B0DS8PP26V",
+    },
+    "B0DSG16349": {
+        "title": "FEBERICA Upholstered King Size Bed for Bedroom | Wooden Double Bed | Platform Cot Bed | 6.5 x 6 Ft | Sheesham",
+        "canonical": "https://www.amazon.in/dp/B0DSG16349",
+    },
+    "B0DSLB1778": {
+        "title": "SoarTalent Oversized 3-Seater Cloud Sectional Sofa w/2 Ottomans | Camel Velvet, 130\" L-Shaped Family Couch",
+        "canonical": "https://www.amazon.in/dp/B0DSLB1778",
+    },
+    "B0DTHPWFWK": {
+        "title": "Furniseworlds Bar Counter Stand for Balcony Railing, Balcony Railing Hanging Table Folding Balcony",
+        "canonical": "https://www.amazon.in/dp/B0DTHPWFWK",
+    },
+    "B0DTV21KQQ": {
+        "title": "CROWN ART SHOPPEE Accent Table, Side Table, Small End Table, and Rectangular Bedside Table",
+        "canonical": "https://www.amazon.in/dp/B0DTV21KQQ",
+    },
+    "B0F6VQSQZN": {
+        "title": "neuspace Uno Engineered Wood Wardrobe for Clothes with 1 Door | Storage Cabinet",
+        "canonical": "https://www.amazon.in/dp/B0F6VQSQZN",
+    },
+    "B0GRJG151M": {
+        "title": "TRENQON Multi-Purpose Laptop Table for Bed (60x40 cm), Foldable Study Table with Tablet Dock Stand",
+        "canonical": "https://www.amazon.in/dp/B0GRJG151M",
+    },
+}
+
+MOCK_CANONICAL_REDIRECTS = {
+    "B0DWXMXXPN": (
+        "beAAtho Fusion Work & Study Desk (Variant Listing)",
+        "B0FSMG7J6Q",
+    ),
+    "B0FSN4SK8T": (
+        "beAAtho Fusion Work & Study Desk (Variant Listing)",
+        "B0FSMG7J6Q",
+    ),
+    "B0FFGZK7ZG": (
+        "neuspace Uno Engineered Wood Wardrobe for Clothes with 1 Door",
+        "B0F6VQSQZN",
+    ),
+    "B0H26YWBMX": (
+        "TRENQON Multi-Purpose Laptop Table for Bed (60x40 cm)",
+        "B0GRJG151M",
+    ),
 }
 
 
@@ -59,18 +107,19 @@ async def mock_dp(asin: str, request: Request):
             status_code=302,
         )
 
-    # 3. Canonical Mismatch: B0DWXMXXPN / B0FSN4SK8T land on 200, but canonical tag points to B0FSMG7J6Q
-    if asin_clean in ("B0DWXMXXPN", "B0FSN4SK8T"):
-        target_canonical = f"{mount_base}/dp/B0FSMG7J6Q"
+    # 3. Canonical Mismatch: lands on 200, but canonical tag points to a different ASIN
+    if asin_clean in MOCK_CANONICAL_REDIRECTS:
+        canon_title, target_asin = MOCK_CANONICAL_REDIRECTS[asin_clean]
+        target_canonical = f"{mount_base}/dp/{target_asin}"
         html = f"""<!doctype html>
 <html lang="en">
 <head>
     <meta charset="utf-8">
-    <title>beAAtho Fusion Work & Study Desk (Variant Listing) : Amazon.in: Home & Kitchen</title>
+    <title>{canon_title} : Amazon.in: Home & Kitchen</title>
     <link rel="canonical" href="{target_canonical}">
 </head>
 <body>
-    <h1>beAAtho Fusion Work & Study Desk</h1>
+    <h1>{canon_title}</h1>
     <div id="productDescription">This product variation has merged into the master canonical listing.</div>
 </body>
 </html>"""

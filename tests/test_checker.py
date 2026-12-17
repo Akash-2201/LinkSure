@@ -312,3 +312,147 @@ def test_api_check_and_cancel_endpoints(monkeypatch):
     assert cancel_resp.status_code == 200
     assert cancel_resp.json()["status"] == "cancelled"
     assert JOBS[job_id].status == "CANCELLED"
+
+
+def test_real_amazon_404_with_automated_access_comment_is_not_found():
+    """
+    Regression test: Real Amazon 404 dog pages include an HTML comment mentioning
+    'automated access' and 'api-services-support@amazon.com'. They MUST classify
+    as NOT_FOUND, never BLOCKED.
+    """
+    amazon_404_html = """<!doctype html>
+<html>
+<head><title>Page Not Found</title></head>
+<body>
+<!--
+    To discuss automated access to Amazon data please contact api-services-support@amazon.com.
+-->
+<b>Looking for something?</b>
+We're sorry. The Web address you entered is not a functioning page on our site.
+</body>
+</html>"""
+    res = classify_response(
+        "B000000000",
+        "https://www.amazon.in/dp/B000000000",
+        "https://www.amazon.in/dp/B000000000",
+        404,
+        amazon_404_html,
+    )
+    assert res.status == STATUS_NOT_FOUND
+    assert res.note == "Amazon has no page for this ID"
+
+
+def test_soft_404_and_soft_captcha_200_classification():
+    # HTTP 200 soft-404 with automated-access comment -> NOT_FOUND
+    soft_404 = """<html><head><title>Page Not Found</title></head>
+    <body><!-- To discuss automated access please contact api-services-support@amazon.com -->
+    <b>Looking for something?</b></body></html>"""
+    res_404 = classify_response(
+        "B000000000",
+        "https://www.amazon.in/dp/B000000000",
+        "https://www.amazon.in/dp/B000000000",
+        200,
+        soft_404,
+    )
+    assert res_404.status == STATUS_NOT_FOUND
+
+    # HTTP 200 amazon.com soft bot interstitial -> BLOCKED
+    soft_captcha = """<html><head><title dir="ltr">Amazon.com</title></head>
+    <body><h4>Click the button below to continue shopping</h4>
+    <form method="get" action="/errors_page/validateCaptcha"></form></body></html>"""
+    res_blocked = classify_response(
+        "B08N5WRWNW",
+        "https://www.amazon.com/dp/B08N5WRWNW",
+        "https://www.amazon.com/dp/B08N5WRWNW",
+        200,
+        soft_captcha,
+    )
+    assert res_blocked.status == STATUS_BLOCKED
+
+
+def test_product_mentioning_captcha_in_title_is_ok():
+    """A real product listing whose title/text mentions 'captcha' must not be marked BLOCKED."""
+    prod_html = """<html>
+    <head>
+        <title>Understanding Captcha Security Systems : Amazon.in: Books</title>
+        <link rel="canonical" href="https://www.amazon.in/Understanding-Captcha/dp/0143452126" />
+    </head>
+    <body><span id="productTitle">Understanding Captcha Security Systems</span></body>
+    </html>"""
+    res = classify_response(
+        "0143452126",
+        "https://www.amazon.in/dp/0143452126",
+        "https://www.amazon.in/dp/0143452126",
+        200,
+        prod_html,
+    )
+    assert res.status == STATUS_OK
+    assert res.final_asin == "0143452126"
+
+
+def test_parse_input_ignores_english_words_and_accepts_parens_and_isbns():
+    raw = (
+        "Check headphones production everything (B0DS8PP26V) "
+        "0143452126 014345212X "
+        "https://www.amazon.in/Adjustable-Chair/dp/B0FSN4SK8T/ref=sr_1_1 "
+        "https://example.com/product/abcdefghij1234"
+    )
+    summary = parse_input(raw)
+    assert summary.unique_asins == ["B0DS8PP26V", "0143452126", "014345212X", "B0FSN4SK8T"]
+    assert "headphones" in summary.invalid_skipped
+    assert "production" in summary.invalid_skipped
+
+
+@pytest.mark.asyncio
+async def test_ui_sample_8_ids_against_mock_server(monkeypatch):
+    """All 8 UI sample IDs must return 5 OK and 3 REDIRECTED in DEMO_MODE / mock server."""
+    transport = httpx.ASGITransport(app=mock_app)
+    orig_async_client = httpx.AsyncClient
+
+    def patched_async_client(*args, **kwargs):
+        kwargs["transport"] = transport
+        kwargs["base_url"] = "http://testserver"
+        return orig_async_client(*args, **kwargs)
+
+    monkeypatch.setattr("backend.checker.httpx.AsyncClient", patched_async_client)
+
+    sample_ids = [
+        "B0DS8PP26V",
+        "B0DSG16349",
+        "B0DSLB1778",
+        "B0FSN4SK8T",
+        "B0DTHPWFWK",
+        "B0DTV21KQQ",
+        "B0FFGZK7ZG",
+        "B0H26YWBMX",
+    ]
+    runner = LinkCheckerRunner(
+        asins=sample_ids,
+        domain="amazon.in",
+        speed="careful",
+        mock_base_url="http://testserver",
+        delay_override=(0.0, 0.0),
+    )
+    results = await runner.run()
+    by_asin = {r.asin: r for r in results}
+
+    assert len(results) == 8
+    for ok_id in ("B0DS8PP26V", "B0DSG16349", "B0DSLB1778", "B0DTHPWFWK", "B0DTV21KQQ"):
+        assert by_asin[ok_id].status == STATUS_OK
+    assert by_asin["B0FSN4SK8T"].status == STATUS_REDIRECTED
+    assert by_asin["B0FSN4SK8T"].final_asin == "B0FSMG7J6Q"
+    assert by_asin["B0FFGZK7ZG"].status == STATUS_REDIRECTED
+    assert by_asin["B0FFGZK7ZG"].final_asin == "B0F6VQSQZN"
+    assert by_asin["B0H26YWBMX"].status == STATUS_REDIRECTED
+    assert by_asin["B0H26YWBMX"].final_asin == "B0GRJG151M"
+
+
+def test_api_check_rejects_invalid_domain_and_invalid_asin():
+    client = TestClient(app)
+    bad_domain = client.post("/api/check", json={"asins": ["B0DS8PP26V"], "domain": "evil.com"})
+    assert bad_domain.status_code == 400
+    assert "Unsupported Amazon domain" in bad_domain.json()["detail"]
+
+    bad_asin = client.post("/api/check", json={"asins": ["../../etc/passwd"], "domain": "amazon.in"})
+    assert bad_asin.status_code == 400
+    assert "Invalid ASIN format" in bad_asin.json()["detail"]

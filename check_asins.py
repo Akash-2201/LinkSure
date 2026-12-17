@@ -26,8 +26,11 @@ from urllib.parse import urlparse
 import requests
 
 ASIN_RE = re.compile(r"\b[A-Z0-9]{10}\b")
-PATH_ASIN_RE = re.compile(r"/(?:dp|gp/product|gp/aw/d|product)/([A-Z0-9]{10})", re.I)
-CANON_RE = re.compile(r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\']([^"\']+)', re.I)
+ASIN_STRICT_RE = re.compile(r"^(?=.*\d)[A-Z0-9]{10}$")
+PATH_ASIN_RE = re.compile(r"/(?:dp|gp/product|gp/aw/d|product)/([A-Z0-9]{10})(?![A-Z0-9])", re.I)
+LINK_TAG_RE = re.compile(r"<link\b[^>]*>", re.I)
+REL_CANON_RE = re.compile(r"""\brel\s*=\s*["']?canonical["']?""", re.I)
+HREF_RE = re.compile(r"""\bhref\s*=\s*(?:["']([^"']+)["']|([^\s>]+))""", re.I)
 TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 
 HEADERS = {
@@ -46,20 +49,36 @@ OK, REDIRECTED, NOT_FOUND, BLOCKED, ERROR = (
 
 def parse_ids(raw_text):
     """Pull ASINs out of messy pasted text (blank lines, commas, full URLs...)."""
+    normalized = re.sub(r"[\s,;|\"\'\[\]()<>]+", "\n", raw_text or "")
     seen, out = set(), []
-    for tok in ASIN_RE.findall(raw_text.upper()):
-        # real ASINs here start with B0; also allow old 10-digit ISBN-style ids
-        if not (tok.startswith("B0") or tok.isdigit()):
+    for tok in normalized.split("\n"):
+        tok = tok.strip()
+        if not tok:
             continue
-        if tok not in seen:
-            seen.add(tok)
-            out.append(tok)
+        m = PATH_ASIN_RE.search(tok)
+        cand = m.group(1).upper() if m else tok.upper()
+        if not ASIN_STRICT_RE.match(cand):
+            continue
+        if cand not in seen:
+            seen.add(cand)
+            out.append(cand)
     return out
 
 
 def asin_from_url(url):
     m = PATH_ASIN_RE.search(urlparse(url).path)
     return m.group(1).upper() if m else None
+
+
+def extract_canonical_url(html_content):
+    for tag in LINK_TAG_RE.findall(html_content or ""):
+        if REL_CANON_RE.search(tag):
+            hm = HREF_RE.search(tag)
+            if hm:
+                href = html.unescape(hm.group(1) or hm.group(2) or "").strip()
+                if href:
+                    return href
+    return None
 
 
 def check_one(session, asin, domain, timeout=20, retries=2):
@@ -78,25 +97,47 @@ def check_one(session, asin, domain, timeout=20, retries=2):
         res["final_url"] = r.url
         body = r.text or ""
         low = body.lower()
+        m_title = TITLE_RE.search(body)
+        if m_title:
+            res["title"] = html.unescape(re.sub(r"\s+", " ", m_title.group(1))).strip()[:140]
 
-        # Amazon bot wall / throttling
-        if (r.status_code in (503, 429) or "captcha" in low
-                or "api-services-support@amazon" in low or "/errors/validatecaptcha" in low):
+        # Explicit throttle / bot-wall HTTP statuses
+        if r.status_code in (503, 429):
+            res["status"], res["note"] = BLOCKED, f"Amazon showed captcha/throttle (HTTP {r.status_code}) - retry later or slow down"
+            time.sleep(4 * (attempt + 1))
+            continue
+
+        # Check HTTP 404 before body checks (Amazon 404 pages contain an automated-access HTML comment)
+        if r.status_code == 404:
+            res["status"], res["note"] = NOT_FOUND, "Amazon has no page for this ID"
+            return res
+
+        # Soft bot-wall / captcha interstitials (often HTTP 200)
+        if (
+            "validatecaptcha" in low
+            or "enter the characters you see below" in low
+            or "type the characters you see in this image" in low
+            or "click the button below to continue shopping" in low
+            or "sorry, we just need to make sure you're not a robot" in low
+            or re.search(r"<title[^>]*>\s*(?:robot check|amazon\s+captcha|sorry!\s*something went wrong)", low)
+        ):
             res["status"], res["note"] = BLOCKED, "Amazon showed captcha/throttle - retry later or slow down"
             time.sleep(4 * (attempt + 1))
             continue
 
-        if r.status_code == 404 or "page not found" in low[:6000] or "looking for something?" in low:
+        canon_href = extract_canonical_url(body)
+        has_product_marker = bool(canon_href) or 'id="producttitle"' in low
+        if (
+            "the web address you entered is not a functioning page" in low[:8000]
+            or "sorry, we couldn't find that page" in low[:8000]
+            or "dogs of amazon" in low[:8000]
+            or (not has_product_marker and ("page not found" in low[:6000] or "looking for something?" in low[:8000]))
+        ):
             res["status"], res["note"] = NOT_FOUND, "Amazon has no page for this ID"
             return res
 
-        m = TITLE_RE.search(body)
-        if m:
-            res["title"] = html.unescape(re.sub(r"\s+", " ", m.group(1))).strip()[:140]
-
         final_asin = asin_from_url(r.url)
-        canon = CANON_RE.search(body)
-        canon_asin = asin_from_url(canon.group(1)) if canon else None
+        canon_asin = asin_from_url(canon_href) if canon_href else None
         res["final_asin"] = final_asin or canon_asin or ""
 
         if r.status_code >= 400:
@@ -110,8 +151,12 @@ def check_one(session, asin, domain, timeout=20, retries=2):
             res["status"] = REDIRECTED
             res["note"] = f"Page canonical is a different product ({canon_asin})"
             res["final_asin"] = canon_asin
-        elif final_asin is None and canon_asin is None:
+        elif final_asin is None and canon_asin == asin:
+            res["status"] = OK
+            res["final_asin"] = asin
+        elif final_asin != asin:
             res["status"] = REDIRECTED
+            res["final_asin"] = ""
             res["note"] = "Did not land on a product page (sent to search/home?)"
         else:
             res["status"] = OK
@@ -127,7 +172,7 @@ def write_csv(rows, path):
         w.writerows(rows)
 
 
-def write_html(rows, path):
+def write_html(rows, path, domain="amazon.in"):
     colors = {OK: "#1a7f37", REDIRECTED: "#b35900", NOT_FOUND: "#cf222e",
               BLOCKED: "#6e40c9", ERROR: "#6e7781"}
     counts = {}
@@ -137,10 +182,13 @@ def write_html(rows, path):
     tr = []
     for r in rows:
         c = colors.get(r["status"], "#000")
-        fin = (f'<a href="{html.escape(r["final_url"])}" target="_blank">{html.escape(r["final_asin"] or "-")}</a>'
-               if r["final_url"] else "-")
+        landed_href = r["final_url"]
+        if r["status"] == REDIRECTED and r["final_asin"] and asin_from_url(r["final_url"] or "") != r["final_asin"]:
+            landed_href = f"https://www.{domain}/dp/{r['final_asin']}"
+        fin = (f'<a href="{html.escape(landed_href)}" target="_blank">{html.escape(r["final_asin"] or "-")}</a>'
+               if landed_href else "-")
         tr.append(
-            f'<tr><td><a href="{html.escape(r["start_url"])}" target="_blank">{r["asin"]}</a></td>'
+            f'<tr><td><a href="{html.escape(r["start_url"])}" target="_blank">{html.escape(r["asin"])}</a></td>'
             f'<td style="color:{c};font-weight:600">{r["status"]}</td><td>{fin}</td>'
             f'<td>{html.escape(r["title"])}</td><td>{html.escape(r["note"])}</td></tr>'
         )
@@ -193,7 +241,7 @@ def main():
             time.sleep(max(0.3, random.uniform(args.delay * 0.6, args.delay * 1.4)))
 
     write_csv(rows, f"{args.out}.csv")
-    write_html(rows, f"{args.out}.html")
+    write_html(rows, f"{args.out}.html", domain=args.domain)
 
     bad = [r for r in rows if r["status"] != OK]
     print(f"\nDone. OK: {len(rows) - len(bad)}   Problems: {len(bad)}")

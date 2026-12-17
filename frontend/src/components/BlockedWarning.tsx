@@ -19,12 +19,30 @@ export const BlockedWarning: React.FC<BlockedWarningProps> = ({
 
   const blockedResults = results.filter((r) => r.status === 'BLOCKED');
   const blockedCount = blockedResults.length;
+  const errorCount = results.filter((r) => r.status === 'ERROR').length;
   const verifiedCount = results.filter(
     (r) => r.status === 'OK' || r.status === 'REDIRECTED' || r.status === 'NOT_FOUND'
   ).length;
   const total = results.length;
   const cachedCount = results.filter((r) => r.cached).length;
   const allBlocked = !isRunning && verifiedCount === 0 && blockedCount > 0;
+  const hasIssues = blockedCount > 0 || errorCount > 0;
+
+  const stripBg = blockedCount > 0
+    ? 'var(--status-blocked-bg)'
+    : errorCount > 0
+      ? 'var(--status-error-bg)'
+      : 'var(--status-ok-bg)';
+  const stripBorder = blockedCount > 0
+    ? 'var(--status-blocked-border)'
+    : errorCount > 0
+      ? 'var(--status-error-border)'
+      : 'var(--status-ok-border)';
+  const stripColor = blockedCount > 0
+    ? 'var(--status-blocked)'
+    : errorCount > 0
+      ? 'var(--status-error)'
+      : 'var(--status-ok)';
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', marginBottom: '1.25rem' }}>
@@ -38,18 +56,23 @@ export const BlockedWarning: React.FC<BlockedWarningProps> = ({
           gap: '0.6rem',
           padding: '0.65rem 0.95rem',
           borderRadius: 'var(--radius-md)',
-          backgroundColor: blockedCount > 0 ? 'var(--status-blocked-bg)' : 'var(--status-ok-bg)',
-          border: `1px solid ${blockedCount > 0 ? 'var(--status-blocked-border)' : 'var(--status-ok-border)'}`,
-          color: blockedCount > 0 ? 'var(--status-blocked)' : 'var(--status-ok)',
+          backgroundColor: stripBg,
+          border: `1px solid ${stripBorder}`,
+          color: stripColor,
           fontSize: '0.84rem',
           fontWeight: 600,
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-          {blockedCount > 0 ? <ShieldAlert size={17} /> : <ShieldCheck size={17} />}
+          {hasIssues ? <ShieldAlert size={17} /> : <ShieldCheck size={17} />}
           <span>
             Blocked rate: <strong>{verifiedCount} of {total} verified</strong>,{' '}
             <strong>{blockedCount} blocked by Amazon</strong>
+            {errorCount > 0 && (
+              <>
+                , <strong>{errorCount} {errorCount === 1 ? 'error' : 'errors'}</strong>
+              </>
+            )}
           </span>
           {cachedCount > 0 && (
             <span style={{

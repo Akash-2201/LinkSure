@@ -6,6 +6,7 @@ interface ProgressBarProps {
   total: number;
   elapsedSeconds: number;
   isRunning: boolean;
+  outcome?: 'running' | 'completed' | 'cancelled' | 'error';
   onCancel: () => void;
 }
 
@@ -14,9 +15,24 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({
   total,
   elapsedSeconds,
   isRunning,
+  outcome = isRunning ? 'running' : 'completed',
   onCancel,
 }) => {
   const percentage = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
+  const statusLabel = isRunning
+    ? 'Checking Amazon Links...'
+    : outcome === 'cancelled'
+      ? 'Check Cancelled'
+      : outcome === 'error'
+        ? 'Check Interrupted'
+        : 'Check Complete';
+  const trackFillColor = isRunning
+    ? 'var(--primary)'
+    : outcome === 'cancelled'
+      ? 'var(--status-redirect)'
+      : outcome === 'error'
+        ? 'var(--status-notfound)'
+        : 'var(--status-ok)';
 
   return (
     <div style={{
@@ -39,7 +55,7 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({
             <Loader2 size={16} className="animate-pulse" style={{ color: 'var(--primary)', animation: 'spin 1.5s linear infinite' }} />
           )}
           <span style={{ fontWeight: 600, color: 'var(--text-main)' }}>
-            {isRunning ? 'Checking Amazon Links...' : 'Check Complete'}
+            {statusLabel}
           </span>
           <span className="mono" style={{ color: 'var(--text-muted)' }}>
             {completed} of {total} checked ({percentage}%)
@@ -86,7 +102,7 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({
         <div style={{
           width: `${percentage}%`,
           height: '100%',
-          backgroundColor: isRunning ? 'var(--primary)' : 'var(--status-ok)',
+          backgroundColor: trackFillColor,
           borderRadius: '999px',
           transition: 'width 0.25s ease-out',
         }} />

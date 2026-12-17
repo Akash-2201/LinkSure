@@ -38,6 +38,61 @@ const INITIAL_PARSE: ParseSummary = {
   invalid_count: 0,
 };
 
+const PATH_ASIN_RE = /\/(?:dp|gp\/product|gp\/aw\/d|product)\/([A-Za-z0-9]{10})(?![A-Za-z0-9])/i;
+const ASIN_STRICT_RE = /^(?=.*\d)[A-Z0-9]{10}$/;
+
+function parseLocalFallback(rawText: string): ParseSummary {
+  const normalized = rawText.replace(/[\s,;|"'\[\]()<>]+/g, '\n');
+  const rawTokens = normalized.split('\n').map((t) => t.trim()).filter(Boolean);
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  const duplicates: string[] = [];
+  const invalid: string[] = [];
+
+  for (const tok of rawTokens) {
+    const urlMatch = PATH_ASIN_RE.exec(tok);
+    const cand = (urlMatch ? urlMatch[1] : tok).toUpperCase();
+    if (ASIN_STRICT_RE.test(cand)) {
+      if (seen.has(cand)) {
+        duplicates.push(cand);
+      } else {
+        seen.add(cand);
+        unique.push(cand);
+      }
+    } else if (tok.length <= 60 && !invalid.includes(tok)) {
+      invalid.push(tok);
+    }
+  }
+
+  return {
+    unique_asins: unique,
+    total_found: unique.length,
+    duplicates_count: duplicates.length,
+    duplicates,
+    invalid_skipped: invalid,
+    invalid_count: invalid.length,
+  };
+}
+
+function mergeResults(prev: CheckResult[], incoming: CheckResult[], replaceExisting: boolean): CheckResult[] {
+  const next = [...prev];
+  const indexByAsin = new Map<string, number>();
+  next.forEach((r, i) => indexByAsin.set(r.asin, i));
+
+  for (const item of incoming) {
+    const existingIdx = indexByAsin.get(item.asin);
+    if (existingIdx !== undefined) {
+      if (replaceExisting) {
+        next[existingIdx] = item;
+      }
+    } else {
+      indexByAsin.set(item.asin, next.length);
+      next.push(item);
+    }
+  }
+  return next;
+}
+
 export const App: React.FC = () => {
   // Theme management
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
@@ -111,15 +166,18 @@ export const App: React.FC = () => {
 
   // Active check execution state
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [canExportServerCsv, setCanExportServerCsv] = useState<boolean>(false);
+  const [resultsDomain, setResultsDomain] = useState<string>('amazon.in');
   const [isRunning, setIsRunning] = useState<boolean>(false);
+  const [jobOutcome, setJobOutcome] = useState<'running' | 'completed' | 'cancelled' | 'error'>('completed');
   const [results, setResults] = useState<CheckResult[]>([]);
+  const [batchCompleted, setBatchCompleted] = useState<number>(0);
   const [totalToCheck, setTotalToCheck] = useState<number>(0);
   const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
   const [activeFilter, setActiveFilter] = useState<StatusType | 'ALL'>('ALL');
 
   // Summary counts computed directly from the results array so they can NEVER disagree
   const counts = useMemo(() => computeCounts(results), [results]);
-  const completedCount = results.length;
 
   // History & Drawer state
   const [history, setHistory] = useState<RunHistoryItem[]>(() => {
@@ -134,6 +192,8 @@ export const App: React.FC = () => {
 
   const sseRef = useRef<EventSource | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const resultsRef = useRef<CheckResult[]>([]);
+  const userCancelledRef = useRef<boolean>(false);
 
   // Debounced input parsing (local fallback if server is waking up, synced with /api/parse)
   useEffect(() => {
@@ -157,27 +217,7 @@ export const App: React.FC = () => {
       } catch {
         // Fallback local regex parsing while server wakes up
       }
-      const tokens = inputText.match(/[A-Z0-9]{10}/gi) || [];
-      const seen = new Set<string>();
-      const unique: string[] = [];
-      let dups = 0;
-      tokens.forEach((t) => {
-        const up = t.toUpperCase();
-        if (seen.has(up)) {
-          dups++;
-        } else {
-          seen.add(up);
-          unique.push(up);
-        }
-      });
-      setParseSummary({
-        unique_asins: unique,
-        total_found: unique.length,
-        duplicates_count: dups,
-        duplicates: [],
-        invalid_skipped: [],
-        invalid_count: 0,
-      });
+      setParseSummary(parseLocalFallback(inputText));
     }, 250);
 
     return () => clearTimeout(timer);
@@ -212,9 +252,15 @@ export const App: React.FC = () => {
   const handleLoadRun = (run: RunHistoryItem) => {
     if (isRunning) return;
     setActiveJobId(run.id);
+    setCanExportServerCsv(false);
+    resultsRef.current = run.results;
     setResults(run.results);
+    setBatchCompleted(run.results.length);
     setTotalToCheck(run.total);
+    setElapsedSeconds(0);
+    setJobOutcome('completed');
     setDomain(run.domain);
+    setResultsDomain(run.domain);
     setSpeed(run.speed === 'slow' ? 'careful' : run.speed);
     setActiveFilter('ALL');
     setErrorBanner(null);
@@ -222,19 +268,28 @@ export const App: React.FC = () => {
 
   const handleStartCheck = async (
     overrideAsins?: string[],
-    options?: { speedOverride?: SpeedPreset; forceRecheck?: boolean }
+    options?: { speedOverride?: SpeedPreset; forceRecheck?: boolean; mergeIntoExisting?: boolean }
   ) => {
     const asinsToCheck = overrideAsins || parseSummary.unique_asins;
     if (asinsToCheck.length === 0 || isRunning) return;
 
     const effectiveSpeed = options?.speedOverride || speed;
     const forceRecheck = options?.forceRecheck ?? false;
+    const mergeIntoExisting = options?.mergeIntoExisting ?? false;
+    const targetDomain = mergeIntoExisting ? resultsDomain : domain;
 
+    userCancelledRef.current = false;
     setErrorBanner(null);
-    setResults([]);
+    if (!mergeIntoExisting) {
+      resultsRef.current = [];
+      setResults([]);
+      setResultsDomain(targetDomain);
+    }
+    setBatchCompleted(0);
     setTotalToCheck(asinsToCheck.length);
     setElapsedSeconds(0);
     setIsRunning(true);
+    setJobOutcome('running');
     setActiveFilter('ALL');
 
     if (timerRef.current) clearInterval(timerRef.current);
@@ -248,7 +303,7 @@ export const App: React.FC = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           asins: asinsToCheck,
-          domain,
+          domain: targetDomain,
           speed: effectiveSpeed,
           force_recheck: forceRecheck,
         }),
@@ -274,28 +329,30 @@ export const App: React.FC = () => {
         setDemoMode(data.demo_mode);
       }
       setActiveJobId(job_id);
+      setCanExportServerCsv(!mergeIntoExisting);
 
       if (sseRef.current) sseRef.current.close();
       const sse = new EventSource(apiUrl(`/api/jobs/${job_id}/stream`));
       sseRef.current = sse;
 
-      const mergeResults = (prev: CheckResult[], incoming: CheckResult[]): CheckResult[] => {
-        const seen = new Set(prev.map((r) => r.asin));
-        const next = [...prev];
+      let doneReceived = false;
+      const batchSeen = new Set<string>();
+
+      const applyIncoming = (incoming: CheckResult[]) => {
         for (const item of incoming) {
-          if (!seen.has(item.asin)) {
-            seen.add(item.asin);
-            next.push(item);
-          }
+          batchSeen.add(item.asin);
         }
-        return next;
+        setBatchCompleted(batchSeen.size);
+        const updated = mergeResults(resultsRef.current, incoming, mergeIntoExisting);
+        resultsRef.current = updated;
+        setResults(updated);
       };
 
       sse.addEventListener('init', (event) => {
         try {
           const payload = JSON.parse(event.data);
           if (Array.isArray(payload.existing_results) && payload.existing_results.length > 0) {
-            setResults((prev) => mergeResults(prev, payload.existing_results));
+            applyIncoming(payload.existing_results);
           }
         } catch (e) {
           console.error('Error parsing SSE init event', e);
@@ -306,98 +363,124 @@ export const App: React.FC = () => {
         try {
           const payload = JSON.parse(event.data);
           if (payload.result) {
-            setResults((prev) => mergeResults(prev, [payload.result]));
+            applyIncoming([payload.result]);
           }
         } catch (e) {
           console.error('Error parsing SSE result event', e);
         }
       });
 
-      sse.addEventListener('done', () => {
+      sse.addEventListener('done', (event) => {
+        doneReceived = true;
         setIsRunning(false);
         if (timerRef.current) clearInterval(timerRef.current);
         sse.close();
 
-        setResults((currentResults) => {
+        let finalOutcome: 'completed' | 'cancelled' | 'error' = 'completed';
+        try {
+          const payload = JSON.parse((event as MessageEvent).data);
+          if (payload.status === 'CANCELLED') finalOutcome = 'cancelled';
+          else if (payload.status === 'FAILED') finalOutcome = 'error';
+        } catch {}
+        if (userCancelledRef.current) finalOutcome = 'cancelled';
+        setJobOutcome(finalOutcome);
+
+        const currentResults = resultsRef.current;
+        if (currentResults.length > 0) {
           const newHistoryItem: RunHistoryItem = {
             id: job_id,
             timestamp: new Date().toISOString(),
-            domain,
+            domain: targetDomain,
             speed: effectiveSpeed,
-            total: asinsToCheck.length,
+            total: currentResults.length,
             counts: computeCounts(currentResults),
             results: currentResults,
-            asins: asinsToCheck,
+            asins: currentResults.map((r) => r.asin),
           };
           saveToHistory(newHistoryItem);
-          return currentResults;
-        });
+        }
       });
 
       sse.onerror = () => {
+        if (doneReceived) return;
         setIsRunning(false);
         if (timerRef.current) clearInterval(timerRef.current);
         sse.close();
+        if (userCancelledRef.current) {
+          setJobOutcome('cancelled');
+        } else {
+          setJobOutcome('error');
+          setErrorBanner('Lost connection to the check stream before completion. Please try again.');
+        }
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to initiate check job';
       setErrorBanner(msg);
       setIsRunning(false);
+      setJobOutcome('error');
       if (timerRef.current) clearInterval(timerRef.current);
     }
   };
 
   const handleCancel = async () => {
     if (!activeJobId) return;
+    userCancelledRef.current = true;
+    if (sseRef.current) sseRef.current.close();
+    if (timerRef.current) clearInterval(timerRef.current);
+    setIsRunning(false);
+    setJobOutcome('cancelled');
     try {
       await fetch(apiUrl(`/api/jobs/${activeJobId}/cancel`), { method: 'POST' });
     } catch (e) {
       console.error('Error cancelling job', e);
     }
-    if (sseRef.current) sseRef.current.close();
-    if (timerRef.current) clearInterval(timerRef.current);
-    setIsRunning(false);
   };
 
   const handleDownloadCsv = () => {
-    if (activeJobId) {
+    if (activeJobId && canExportServerCsv) {
       window.open(apiUrl(`/api/jobs/${activeJobId}/export.csv`), '_blank');
     } else if (results.length > 0) {
-      const cols = ['asin', 'status', 'start_url', 'final_url', 'final_asin', 'http', 'title', 'note', 'cached'];
+      const cols = ['asin', 'status', 'start_url', 'final_url', 'final_asin', 'http', 'title', 'note', 'cached', 'fetch_provider'];
+      const esc = (v: string) => `"${v.replace(/"/g, '""')}"`;
       const rows = [cols.join(',')];
       for (const r of results) {
         rows.push([
-          `"${r.asin}"`,
-          `"${r.status}"`,
-          `"${r.start_url}"`,
-          `"${r.final_url}"`,
-          `"${r.final_asin}"`,
-          `"${r.http_status || ''}"`,
-          `"${(r.title || '').replace(/"/g, '""')}"`,
-          `"${(r.note || '').replace(/"/g, '""')}"`,
-          `"${Boolean(r.cached)}"`,
+          esc(r.asin),
+          esc(r.status),
+          esc(r.start_url),
+          esc(r.final_url),
+          esc(r.final_asin),
+          esc(String(r.http_status || '')),
+          esc(r.title || ''),
+          esc(r.note || ''),
+          esc(String(Boolean(r.cached))),
+          esc(r.fetch_provider || 'direct'),
         ].join(','));
       }
       const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `linksure_export_${Date.now()}.csv`;
+      a.download = `linksure_${activeJobId || Date.now()}.csv`;
       a.click();
       URL.revokeObjectURL(url);
     }
   };
 
   const handleRecheckSingle = (asin: string, forceRecheck = true) => {
-    handleStartCheck([asin], { forceRecheck });
+    handleStartCheck([asin], { forceRecheck, mergeIntoExisting: results.length > 1 });
   };
 
   const handleRecheckBlocked = (asinsToRecheck: string[]) => {
-    handleStartCheck(asinsToRecheck, { speedOverride: 'slow', forceRecheck: true });
+    handleStartCheck(asinsToRecheck, {
+      speedOverride: 'slow',
+      forceRecheck: true,
+      mergeIntoExisting: results.length > asinsToRecheck.length,
+    });
   };
 
   const handleForceRecheckAll = (asinsToRecheck: string[]) => {
-    handleStartCheck(asinsToRecheck, { forceRecheck: true });
+    handleStartCheck(asinsToRecheck, { forceRecheck: true, mergeIntoExisting: false });
   };
 
   return (
@@ -499,10 +582,11 @@ export const App: React.FC = () => {
       {/* Live Progress Bar */}
       {(isRunning || results.length > 0) && (
         <ProgressBar
-          completed={completedCount}
+          completed={batchCompleted}
           total={totalToCheck || results.length}
           elapsedSeconds={elapsedSeconds}
           isRunning={isRunning}
+          outcome={jobOutcome}
           onCancel={handleCancel}
         />
       )}
@@ -527,7 +611,7 @@ export const App: React.FC = () => {
       {/* Bulk Action Toolbar */}
       <BulkActions
         results={results}
-        domain={domain}
+        domain={resultsDomain}
         onDownloadCsv={handleDownloadCsv}
         onRecheckBlocked={handleRecheckBlocked}
         onForceRecheckAll={handleForceRecheckAll}
@@ -538,7 +622,7 @@ export const App: React.FC = () => {
       <ResultsTable
         results={results}
         activeFilter={activeFilter}
-        domain={domain}
+        domain={resultsDomain}
         onRecheckSingle={handleRecheckSingle}
         isRunning={isRunning}
       />
